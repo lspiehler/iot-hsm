@@ -79,6 +79,15 @@ The agent tells the platform its version, commit and library versions, its capab
 ## A wrong PIN
 A YubiKey blocks its PIN after a few wrong tries, so the agent stops using a token as soon as a login with its PIN fails, whether for a signature or for a channel certificate renewal. Until then it doesn't offer to sign for that token's CAs: when its channel certificate is current it replies that it is busy, with the PIN state `rejected`. After correcting the PIN, reload the slots (`/api/reload`) or restart the agent.
 
+## Several signatures at once
+A YubiKey makes one signature at a time, so requests wait in a queue for each token. The platform says how long it can wait for a signature: `ttl` (10 seconds), and `maxWait` (25 seconds) if it is new enough. Agents from 1.3.0 on plan with `maxWait` (60 seconds at most) and say so in their signed offer, in `signing`:
+
+- `waitSeconds`: how long the agent plans with
+- `ahead`: how many signatures are running or waiting before this one
+- `soon`: whether the signature fits in `ttl`. If not, the platform first listens a moment for an appliance that is free.
+
+A request the token has no time for gets a signed answer with `busy: true`. A signature that runs longer than 5 seconds has the PIN checked. The next one on that token starts when both the signature and the check have ended, when the signature's time is over, or at once if the PIN was rejected (it is then refused). A channel certificate renewal, also a signature on the token, holds the others up for 5 seconds at most.
+
 ## Tests
 ```
 npm test

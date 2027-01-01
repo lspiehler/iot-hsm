@@ -301,7 +301,7 @@ test('a login failure stops the token without asking it again, and other errors 
     assert.equal(iot.getBadpin()[SERIAL], undefined);
 });
 
-test('a signature still running after 5 s has the PIN checked, and the next signature on the token waits for the answer; no reply is made up, and a late result is handled as usual', async function(t) {
+test('a signature still running after 5 s has the PIN checked, and the next signature on the token waits for it to end, unless the PIN is rejected; no reply is made up, and a late result is handled as usual', async function(t) {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     let slotlib = require(path.join(root, 'lib/slotlib'));
     let signCMS = slotlib.signCMS;
@@ -342,7 +342,9 @@ test('a signature still running after 5 s has the PIN checked, and the next sign
             assert.equal(queue.running, 1);
             assert.equal(pending.length, 1);
             answer[0](result, result == 'rejected' ? 'CKR_PIN_INCORRECT' : '');
-            await settle(function() { return queue.running == 0 || pending.length > 1; });
+            if(stopped) {
+                await settle(function() { return queue.running == 0; });
+            }
             await flush();
             assert.equal(iot.getBadpin()[SERIAL] === true, stopped, result);
             if(stopped) {
@@ -351,7 +353,9 @@ test('a signature still running after 5 s has the PIN checked, and the next sign
                 assert.match(lastReply().signed.message, /PIN for this token was rejected/);
                 assert.equal(lastReply().signed.siguuid, 'next-' + result);
             } else {
-                assert.equal(pending.length, 2, result);
+                // a YubiKey can't sign two at once
+                assert.equal(pending.length, 1, result);
+                assert.equal(queue.running, 1);
                 assert.equal(sent.length, 0);
             }
             // the first signature ends after all: its result goes to the platform as before
@@ -361,6 +365,10 @@ test('a signature still running after 5 s has the PIN checked, and the next sign
             assert.equal(lastReply().signed.success, true);
             assert.equal(lastReply().signed.message, 'signed late');
             assert.equal(lastReply().signed.siguuid, 'hang-' + result);
+            if(!stopped) {
+                await settle(function() { return pending.length > 0; });
+                assert.equal(pending.length, 1, 'the next signature starts when the first ended');
+            }
             while(pending.length) {
                 pending.shift()(false, 'signed');
             }
@@ -519,4 +527,162 @@ test('a message on a stopped token whose channel certificate isn\'t current isn\
     iot.setBadpin({});
     await new Promise(function(resolve) { iot.signMessage({ cert: ca, signed: 'reply' }, resolve); });
     assert.deepEqual(token.uses, ['channel']);
+});
+
+// How long the agent plans to sign for: the platform's maxWait, or its ttl when it sends none (platforms before maxWait).
+// The clock is mocked; each signature ends when the test says.
+const signingQueue = function(t) {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+    let slotlib = require(path.join(root, 'lib/slotlib'));
+    let signCMS = slotlib.signCMS;
+    let pending = [];
+    slotlib.signCMS = function(params, callback) { pending.push(callback); };
+    t.after(function() { slotlib.signCMS = signCMS; });
+    // a token of its own, so its queue starts empty; signatures took this long on average
+    ca['token serial'] = 'token ' + t.name;
+    let queue = iot.getQueue(ca);
+    queue.duration = 6000;
+    // the steps before a signature use zlib's threads, which the mocked clock doesn't drive
+    const until = async function(check) {
+        let end = performance.now() + 5000;
+        while(!check() && performance.now() < end) {
+            await new Promise(setImmediate);
+        }
+        assert.ok(check(), 'until(): still not true after 5 s: ' + check);
+        await flush();
+    }
+    // the agent remembers every request it opened, so each test has its own
+    const own = function(siguuid) { return t.name + ' ' + siguuid; }
+    const times = function(extra) { return Object.assign({ ttl: 10 }, extra); }
+    return {
+        pending: pending,
+        queue: queue,
+        until: until,
+        pass: async function(ms) { t.mock.timers.tick(ms); await flush(); },
+        solicit: async function(siguuid, extra) {
+            await receive(Object.assign(times(extra), { type: 'solicit signature', smime: JSON.stringify({ serial: '0102', thumbprint: 'aabb', siguuid: own(siguuid) }) }));
+            await flush();
+            return lastReply();
+        },
+        request: async function(siguuid, extra) {
+            let request = { siguuid: own(siguuid), request: { options: { inform: 'PEM', outform: 'PEM' } } };
+            // it starts, waits or is refused
+            const seen = function() { return pending.length + queue.tasks.length + sent.length; }
+            let before = seen();
+            await receive(Object.assign(times(extra), { type: 'signature request', caindex: 0, signtype: 'cms', smime: zlib.deflateSync(JSON.stringify(request)).toString('base64') }));
+            if(channel.current) {
+                await until(function() { return seen() > before; });
+            }
+        },
+        end: async function() { pending.shift()(false, 'signed'); await flush(); },
+        replies: function() { return sent.map(function(s) { let signed = JSON.parse(s.signed); return Object.assign(signed, { siguuid: signed.siguuid.slice(t.name.length + 1) }); }); }
+    };
+}
+const LONG = { maxWait: 25 };
+const BUSY = 'The IoT HSM is too busy to sign in time. Try again later.';
+
+test('an offer says how long it can wait and how many signatures are ahead, when the platform can wait longer', async function(t) {
+    let q = signingQueue(t);
+    assert.deepEqual((await q.solicit('free', LONG)).signed.signing, { waitSeconds: 25, ahead: 0, soon: true });
+    await q.request('one', LONG);
+    let second = await q.solicit('second', LONG);
+    assert.equal(second.type, 'services offerred');
+    assert.deepEqual(second.signed.signing, { waitSeconds: 25, ahead: 1, soon: false });
+    await q.request('second', LONG);
+    await q.request('third', LONG);
+    // 6 s each: a fourth would end after 24 s, too late to get back in 25
+    assert.equal((await q.solicit('fourth', LONG)).type, 'services busy');
+    // no platform keeps a request waiting here for more than a minute
+    assert.equal((await q.solicit('long', { maxWait: 3600 })).signed.signing.waitSeconds, 60);
+});
+
+test('a token too slow for the ttl never says a signature behind another comes soon', async function(t) {
+    let q = signingQueue(t);
+    q.queue.duration = 9500;
+    await q.request('one', LONG);
+    let reply = await q.solicit('second', LONG);
+    assert.equal(reply.type, 'services offerred');
+    assert.deepEqual(reply.signed.signing, { waitSeconds: 25, ahead: 1, soon: false });
+    // the ttl alone can't judge such a token, so an older platform's request is still tried
+    assert.equal((await q.solicit('older')).type, 'services offerred');
+});
+
+test('without a usable maxWait the ttl counts, as before', async function(t) {
+    let q = signingQueue(t);
+    await q.request('one');
+    for(let extra of [{}, { maxWait: 5 }, { maxWait: '25' }, { maxWait: null }]) {
+        let reply = await q.solicit('second', extra);
+        assert.equal(reply.type, 'services busy', JSON.stringify(extra));
+        assert.equal(reply.signed.signing, undefined);
+    }
+});
+
+test('a signature queued behind slow ones starts when they end, one at a time, within maxWait', async function(t) {
+    let q = signingQueue(t);
+    for(let id of ['one', 'two', 'three']) {
+        await q.request(id, LONG);
+    }
+    for(let left of [2, 1, 0]) {
+        await q.until(function() { return q.pending.length > 0; });
+        await q.pass(7000);
+        assert.equal(q.pending.length, 1);
+        assert.equal(q.queue.tasks.length, left);
+        await q.end();
+    }
+    assert.deepEqual(q.replies().map(function(r) { return [r.siguuid, r.success]; }), [['one', true], ['two', true], ['three', true]]);
+});
+
+test('requests offered together that no longer fit are refused at once, as busy', async function(t) {
+    let q = signingQueue(t);
+    for(let id of ['one', 'two', 'three', 'four']) {
+        await q.request(id, LONG);
+    }
+    assert.equal(q.queue.tasks.length, 2);
+    assert.deepEqual(q.replies(), [{ success: false, siguuid: 'four', message: BUSY, busy: true }]);
+});
+
+test('a queued request the wait has left too little time is refused, and not once the platform gave up', async function(t) {
+    let q = signingQueue(t);
+    await q.request('slow', LONG);
+    await q.request('waits', LONG);
+    await q.pass(20000);
+    await q.end();
+    await q.until(function() { return sent.length == 2; });
+    assert.equal(q.pending.length, 0);
+    assert.deepEqual(q.replies().map(function(r) { return [r.siguuid, r.success, r.busy]; }), [['slow', true, undefined], ['waits', false, true]]);
+    sent.length = 0;
+    // an older platform's request, which is over after 10 s
+    q.queue.duration = 1000;
+    await q.request('slow-2', LONG);
+    await q.request('over');
+    await q.pass(11000);
+    await q.end();
+    assert.deepEqual(q.replies().map(function(r) { return r.siguuid; }), ['slow-2']);
+});
+
+test('a signature that never ends frees the token when the platform gave up on it', async function(t) {
+    let q = signingQueue(t);
+    await q.request('hangs', LONG);
+    await q.pass(5000);
+    await q.pass(19000);
+    assert.equal(q.queue.running, 1);
+    await q.pass(1000);
+    assert.equal(q.queue.running, 0);
+    // it counts as 10 s, not 25, so the token doesn't look busy for long
+    assert.equal(Math.round(q.queue.duration), 6000 * 0.8 + 10000 * 0.2);
+});
+
+test('a refusal never renews an expired channel certificate on the token, and an offer that has to keeps the ttl', async function(t) {
+    let q = signingQueue(t);
+    await q.request('one', LONG);
+    await q.request('two', LONG);
+    await q.request('three', LONG);
+    channel.current = false;
+    token.uses.length = 0;
+    await q.request('four', LONG);
+    await receive({ type: 'solicit signature', ttl: 10, maxWait: 25, smime: JSON.stringify({ serial: '0102', thumbprint: 'aabb', siguuid: 'five' }) });
+    await flush();
+    assert.equal(sent.length, 0);
+    assert.deepEqual(token.uses, []);
+    assert.equal(q.queue.tasks.length, 2);
 });
