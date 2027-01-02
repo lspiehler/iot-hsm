@@ -11,6 +11,8 @@ const Module = require('node:module');
 
 const root = path.join(__dirname, '..');
 process.env.STATEDIR = fs.mkdtempSync(path.join(os.tmpdir(), 'badpin-state-'));
+// a setting of agents before 1.3.1, which may still be there
+process.env.SOFTHSM_CONCURRENCY = '4';
 
 const stub = function(file, exports) {
     let filename = require.resolve(path.join(root, file));
@@ -630,6 +632,26 @@ test('a signature queued behind slow ones starts when they end, one at a time, w
         await q.end();
     }
     assert.deepEqual(q.replies().map(function(r) { return [r.siguuid, r.success]; }), [['one', true], ['two', true], ['three', true]]);
+});
+
+// SoftHSM writes the token's file again at every login, and an openssl process that opens the token at that moment can't read the key
+test('a SoftHSM token gets one signature at a time, whatever SOFTHSM_CONCURRENCY says, and another token doesn\'t wait for it', async function(t) {
+    ca.module = '/usr/lib/softhsm/libsofthsm2.so';
+    let q = signingQueue(t);
+    await q.request('one', LONG);
+    await q.request('two', LONG);
+    let queue = iot.getQueue(ca);
+    assert.deepEqual([queue.running, queue.tasks.length], [1, 1]);
+    assert.equal(iot.getQueue(Object.assign({}, ca, { 'token serial': '20202020' })).running, 0);
+    await q.end();
+    assert.deepEqual([queue.running, queue.tasks.length], [1, 0]);
+    await q.end();
+    assert.equal(queue.running, 0);
+    assert.deepEqual(q.replies().map(function(r) { return r.siguuid; }), ['one', 'two']);
+});
+
+test('Google KMS signs several requests at once', function() {
+    assert.equal(iot.getQueue(Object.assign({}, ca, { module: '/usr/lib/kms/libkmsp11.so' })).limit, 4);
 });
 
 test('requests offered together that no longer fit are refused at once, as busy', async function(t) {
